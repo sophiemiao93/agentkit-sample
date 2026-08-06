@@ -1,0 +1,221 @@
+name: PR Review
+
+"on":
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Request PR reviews
+        id: request
+        env:
+          PR_SERVER_URL: ${{ secrets.PR_SERVER_URL }}
+          PR_SERVER_API_KEY: ${{ secrets.PR_SERVER_API_KEY }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_URL: ${{ github.event.repository.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${PR_SERVER_URL}" ]]; then
+            echo "PR_SERVER_URL secret is not configured" >&2
+            exit 1
+          fi
+          if [[ -z "${PR_SERVER_API_KEY}" ]]; then
+            echo "PR_SERVER_API_KEY secret is not configured" >&2
+            exit 1
+          fi
+
+          base_url="${PR_SERVER_URL%/}"
+          idempotency_key="${REPOSITORY}:${PR_NUMBER}:${HEAD_SHA}"
+
+          jq -n \
+            --arg repository_url "${REPOSITORY_URL}" \
+            --arg pr_number "${PR_NUMBER}" \
+            --arg head_sha "${HEAD_SHA}" \
+            --rawfile general_spec review-specs/general.md \
+            --rawfile security_spec review-specs/security.md \
+            '{
+              repository_url: $repository_url,
+              pr_number: ($pr_number | tonumber),
+              head_sha: $head_sha,
+              reviews: [
+                {id: "general", spec: $general_spec},
+                {id: "security", spec: $security_spec}
+              ]
+            }' > request.json
+
+          response_file="request-response.json"
+          http_status=$(curl --silent --show-error \
+            --connect-timeout 10 \
+            --max-time 60 \
+            --output "${response_file}" \
+            --write-out "%{http_code}" \
+            --request POST \
+            --url "${base_url}/v1/pr-reviews" \
+            --header "Authorization: Bearer ${PR_SERVER_API_KEY}" \
+            --header "Content-Type: application/json" \
+            --header "Idempotency-Key: ${idempotency_key}" \
+            --data @request.json)
+
+          rm -f request.json
+
+          if [[ "${http_status}" != "202" ]]; then
+            echo "PR Server review request failed with HTTP ${http_status}" >&2
+            jq -c 'keys' "${response_file}" >&2 || true
+            exit 1
+          fi
+
+          if ! jq -e '.job_id | strings | length > 0' "${response_file}" >/dev/null; then
+            echo "PR Server response did not contain a non-empty job_id" >&2
+            jq -c 'keys' "${response_file}" >&2 || true
+            exit 1
+          fi
+
+          job_id=$(jq -r '.job_id' "${response_file}")
+          echo "job_id=${job_id}" >> "${GITHUB_OUTPUT}"
+          echo "base_url=${base_url}" >> "${GITHUB_OUTPUT}"
+
+      - name: Poll PR reviews
+        env:
+          PR_SERVER_API_KEY: ${{ secrets.PR_SERVER_API_KEY }}
+          BASE_URL: ${{ steps.request.outputs.base_url }}
+          JOB_ID: ${{ steps.request.outputs.job_id }}
+        run: |
+          set -euo pipefail
+
+          deadline=$((SECONDS + 900))
+          response_file="review-result.json"
+
+          while (( SECONDS < deadline )); do
+            remaining=$((deadline - SECONDS))
+            if (( remaining < 1 )); then
+              break
+            fi
+            request_timeout=$((remaining < 30 ? remaining : 30))
+
+            http_status=$(curl --silent --show-error \
+              --connect-timeout 10 \
+              --max-time "${request_timeout}" \
+              --output "${response_file}" \
+              --write-out "%{http_code}" \
+              --request GET \
+              --url "${BASE_URL}/v1/pr-reviews/${JOB_ID}" \
+              --header "Authorization: Bearer ${PR_SERVER_API_KEY}")
+
+            if [[ "${http_status}" != "200" ]]; then
+              echo "PR Server poll failed with HTTP ${http_status}" >&2
+              jq -c 'keys' "${response_file}" >&2 || true
+              exit 1
+            fi
+
+            status=$(jq -r '.status // empty' "${response_file}")
+
+            if [[ "${status}" == "completed" ]]; then
+              jq -e '
+                (.reviews | type == "array") and
+                (.reviews | length == 2) and
+                (all(.reviews[]; (.id == "general" or .id == "security") and .status == "completed" and (.body | type == "string" and length > 0))) and
+                ([.reviews[].id] | sort == ["general", "security"])
+              ' "${response_file}" >/dev/null || {
+                echo "PR Server completed response has invalid review structure" >&2
+                jq -c '{status, review_ids: (.reviews // [] | map({id, status, has_body: ((.body // "") | length > 0)}))}' "${response_file}" >&2 || true
+                exit 1
+              }
+
+              jq -r '.reviews[] | select(.id == "general") | .body' "${response_file}" > general-review.md
+              jq -r '.reviews[] | select(.id == "security") | .body' "${response_file}" > security-review.md
+              exit 0
+            fi
+
+            if [[ "${status}" == "partial_failed" || "${status}" == "failed" ]]; then
+              echo "PR Server job ended with status ${status}" >&2
+              jq -c '{status, reviews: (.reviews // [] | map({id, status, error}))}' "${response_file}" >&2 || true
+              exit 1
+            fi
+
+            if [[ -z "${status}" ]]; then
+              echo "PR Server poll response did not contain status" >&2
+              jq -c 'keys' "${response_file}" >&2 || true
+              exit 1
+            fi
+
+            remaining=$((deadline - SECONDS))
+            if (( remaining <= 0 )); then
+              break
+            fi
+            sleep_for=$((remaining < 10 ? remaining : 10))
+            sleep "${sleep_for}"
+          done
+
+          echo "Timed out waiting for PR Server job after 15 minutes" >&2
+          exit 1
+
+      - name: Upsert PR comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          upsert_comment() {
+            local strategy="$1"
+            local title="$2"
+            local source_file="$3"
+            local marker="<!-- strategy-review:${strategy} -->"
+            local body_file="${strategy}-comment.md"
+            local comments_file="comments-${strategy}.json"
+
+            {
+              printf '%s\n' "${marker}"
+              printf '## %s\n\n' "${title}"
+              cat "${source_file}"
+            } > "${body_file}"
+
+            gh api \
+              --method GET \
+              "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" \
+              --paginate \
+              --slurp > "${comments_file}"
+
+            comment_id=$(jq -r --arg marker "${marker}" '
+              [.[][]]
+              | map(select(.body | startswith($marker)))
+              | sort_by(.created_at)
+              | last
+              | .id // empty
+            ' "${comments_file}")
+
+            jq -n --rawfile body "${body_file}" '{body: $body}' > comment-payload.json
+
+            if [[ -n "${comment_id}" ]]; then
+              gh api \
+                --method PATCH \
+                "repos/${REPOSITORY}/issues/comments/${comment_id}" \
+                --input comment-payload.json >/dev/null
+            else
+              gh api \
+                --method POST \
+                "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" \
+                --input comment-payload.json >/dev/null
+            fi
+          }
+
+          upsert_comment "general" "General review" "general-review.md"
+          upsert_comment "security" "Security review" "security-review.md"
