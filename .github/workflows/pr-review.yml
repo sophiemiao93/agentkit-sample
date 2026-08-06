@@ -77,7 +77,15 @@ jobs:
 
           if [[ "${http_status}" != "202" ]]; then
             echo "PR Server review request failed with HTTP ${http_status}" >&2
-            jq -c 'keys' "${response_file}" >&2 || true
+            jq -c '
+              if (.detail | type) == "array" then
+                {detail: [.detail[] | {loc, msg, type}]}
+              elif has("detail") then
+                {detail}
+              else
+                {keys: keys}
+              end
+            ' "${response_file}" >&2 || true
             exit 1
           fi
 
